@@ -63,6 +63,7 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
                                    std::shared_ptr<ICancellationSignal>* out) {
     hw_auth_token_t authToken;
     translate(hat, authToken);
+    uint64_t operation = beginOperation();
 #ifndef IMPL_V2
     int error = mDevice->enroll(mDevice, &authToken, mUserId, 60);
 #else
@@ -70,16 +71,18 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
 #endif
     if (error) {
         ALOGE("enroll failed: %d", error);
+        mActiveOperation = 0;
         mCb->onError(Error::UNABLE_TO_PROCESS, error);
     }
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
+    *out = SharedRefBase::make<CancellationSignal>(this, operation);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Session::authenticate(int64_t operationId,
                                          std::shared_ptr<ICancellationSignal>* out) {
     checkSensorLockout();
+    uint64_t operation = beginOperation();
 #ifndef IMPL_V2
     int error = mDevice->authenticate(mDevice, operationId, mUserId);
 #else
@@ -87,10 +90,11 @@ ndk::ScopedAStatus Session::authenticate(int64_t operationId,
 #endif
     if (error) {
         ALOGE("authenticate failed: %d", error);
+        mActiveOperation = 0;
         mCb->onError(Error::UNABLE_TO_PROCESS, error);
     }
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
+    *out = SharedRefBase::make<CancellationSignal>(this, operation);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -98,7 +102,7 @@ ndk::ScopedAStatus Session::detectInteraction(std::shared_ptr<ICancellationSigna
     ALOGD("Detect interaction is not supported");
     mCb->onError(Error::UNABLE_TO_PROCESS, 0 /* vendorCode */);
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
+    *out = SharedRefBase::make<CancellationSignal>(this, 0);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -228,7 +232,17 @@ ndk::ScopedAStatus Session::setIgnoreDisplayTouches(bool /*shouldIgnore*/) {
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Session::cancel() {
+uint64_t Session::beginOperation() {
+    mActiveOperation = ++mLastOperation;
+    return mLastOperation;
+}
+
+ndk::ScopedAStatus Session::cancel(uint64_t operation) {
+    if (operation == 0 || mActiveOperation != operation) {
+        ALOGD("Ignoring cancel for a finished operation");
+        return ndk::ScopedAStatus::ok();
+    }
+
     if (mUdfpsHandler) {
         mUdfpsHandler->cancel();
     }
@@ -236,7 +250,10 @@ ndk::ScopedAStatus Session::cancel() {
     int ret = mDevice->cancel(mDevice);
 
     if (ret == 0) {
-        mCb->onError(Error::CANCELED, 0 /* vendorCode */);
+        // The vendor library may have reported the cancellation from within cancel().
+        if (mActiveOperation.compare_exchange_strong(operation, 0)) {
+            mCb->onError(Error::CANCELED, 0 /* vendorCode */);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
@@ -367,6 +384,11 @@ void Session::notify(const fingerprint_msg_t* msg) {
             int32_t vendorCode = 0;
             Error result = VendorErrorFilter(msg->data.error, &vendorCode);
             ALOGD("onError(%hhd, %d)", result, vendorCode);
+            // Finish the operation first, the framework may start another one on this callback.
+            if (mActiveOperation.exchange(0) == 0 && result == Error::CANCELED) {
+                ALOGD("Ignoring cancellation without an active operation");
+                break;
+            }
             mCb->onError(result, vendorCode);
         } break;
         case FINGERPRINT_ACQUIRED: {
@@ -392,6 +414,7 @@ void Session::notify(const fingerprint_msg_t* msg) {
             ALOGD("onEnrollResult(fid=%d, rem=%d)", msg->data.enroll.finger.fid,
                   msg->data.enroll.samples_remaining);
 #endif
+            if (msg->data.enroll.samples_remaining == 0) mActiveOperation = 0;
             mCb->onEnrollmentProgress(msg->data.enroll.finger.fid,
                                       msg->data.enroll.samples_remaining);
 
@@ -423,6 +446,7 @@ void Session::notify(const fingerprint_msg_t* msg) {
             ALOGD("onAuthenticated(fid=%d)", msg->data.authenticated.finger.fid);
 #endif
             if (msg->data.authenticated.finger.fid != 0) {
+                mActiveOperation = 0;
                 const hw_auth_token_t hat = msg->data.authenticated.hat;
                 HardwareAuthToken authToken;
                 translate(hat, authToken);

@@ -10,6 +10,7 @@
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <android/log.h>
+#include <atomic>
 #include <hardware/hardware.h>
 #include <log/log.h>
 #ifndef IMPL_V2
@@ -64,7 +65,7 @@ class Session : public BnSession {
     ndk::ScopedAStatus onPointerCancelWithContext(const PointerContext& context) override;
     ndk::ScopedAStatus setIgnoreDisplayTouches(bool shouldIgnore) override;
 
-    ndk::ScopedAStatus cancel();
+    ndk::ScopedAStatus cancel(uint64_t operation);
     binder_status_t linkToDeath(AIBinder* binder);
     bool isClosed();
     void notify(const fingerprint_msg_t* msg);
@@ -78,10 +79,15 @@ class Session : public BnSession {
     static Error VendorErrorFilter(int32_t error, int32_t* vendorCode);
     static AcquiredInfo VendorAcquiredFilter(int32_t info, int32_t* vendorCode);
 
+    uint64_t beginOperation();
     bool checkSensorLockout();
     void clearLockout(bool clearAttemptCounter);
     void startLockoutTimer(int64_t timeout);
     void lockoutTimerExpired();
+
+    // Enroll or authenticate operation that can still be cancelled, or 0 if there is none.
+    std::atomic<uint64_t> mActiveOperation = 0;
+    uint64_t mLastOperation = 0;
 
     // lockout timer
     bool mIsLockoutTimerStarted = false;

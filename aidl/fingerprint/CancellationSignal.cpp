@@ -8,10 +8,11 @@
 
 namespace aidl::android::hardware::biometrics::fingerprint {
 
-CancellationSignal::CancellationSignal(Session* session) : mSession(session) {}
+CancellationSignal::CancellationSignal(Session* session, uint64_t operation)
+    : mSession(session), mOperation(operation) {}
 
 ndk::ScopedAStatus CancellationSignal::cancel() {
-    return mSession->cancel();
+    return mSession->cancel(mOperation);
 }
 
 }  // namespace aidl::android::hardware::biometrics::fingerprint
